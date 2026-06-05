@@ -130,7 +130,10 @@ function toProviderModel(entry: OpenAIModelEntry): ProviderModelConfig {
 		input: entry.supportsVision ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,
-		maxTokens: reasoning ? Math.min(16384, contextWindow) : Math.min(4096, contextWindow),
+		// Use the model spec's advertised output capacity, clamped to contextWindow.
+		// The hardcoded 4096/16384 limits (kept from upstream) were too restrictive
+		// — Qwen3 models advertise up to 65536 output tokens.
+			maxTokens: Math.min(entry.max_tokens ?? entry.max_input_tokens ?? contextWindow, contextWindow),
 		compat: {
 			maxTokensField: "max_tokens",
 			supportsDeveloperRole: false,
