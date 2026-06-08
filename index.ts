@@ -57,6 +57,8 @@ const REASONING_MODEL_PATTERNS = [
 ];
 
 const STREAMING_USAGE_ENABLED = process.env.OPENAI_COMPAT_NO_STREAMING_USAGE !== "1";
+/** Cap reported context window (tokens) to force earlier compaction; set OPENAI_COMPAT_MAX_CONTEXT. */
+const MAX_CONTEXT_WINDOW = process.env.OPENAI_COMPAT_MAX_CONTEXT ? parseInt(process.env.OPENAI_COMPAT_MAX_CONTEXT, 10) : null;
 
 function resolveBaseUrl(): string | undefined {
 	return process.env.OPENAI_COMPAT_BASE_URL ?? process.env.OPENAI_BASE_URL;
@@ -121,7 +123,8 @@ function resolveContextWindow(entry: OpenAIModelEntry): number {
 }
 
 function toProviderModel(entry: OpenAIModelEntry): ProviderModelConfig {
-	const contextWindow = resolveContextWindow(entry);
+	const rawContextWindow = resolveContextWindow(entry);
+	const contextWindow = (MAX_CONTEXT_WINDOW && MAX_CONTEXT_WINDOW > 0) ? Math.min(rawContextWindow, MAX_CONTEXT_WINDOW) : rawContextWindow;
 	const reasoning = isReasoningModel(entry.id);
 	return {
 		id: resolveModelId(entry),
@@ -177,16 +180,31 @@ function pruneWindow(w: UsageWindow): void {
 const TRACKING_WINDOW_MS = 60_000;
 const windowState: UsageWindow = { windowStart: 0, requests: 0, entries: [] };
 
+/** Cumulative token spend against the fixed-window budget (never pruned; resets when window rolls over). */
+let sessionTokensTotal = 0;
+let sessionTurnCount = 0;
+/** Budget limit and reset time parsed from 429 response body — more reliable than /user/info tpm_limit. */
+let budgetLimit: number | null = null;
+let budgetResetAt: Date | null = null;
+
 /** Call on request start to increment RPM counter. */
 function trackRequestStart(): void {
 	pruneWindow(windowState);
 	windowState.requests++;
 }
 
-/** Call on response to record token count for TPM. */
+/** Call on response to record token count for TPM and cumulative session budget. */
 function trackTokens(tokenCount: number): void {
 	windowState.entries.push({ timestamp: Date.now(), totalTokens: tokenCount });
 	pruneWindow(windowState);
+	// Reset cumulative if the budget window has rolled over.
+	if (budgetResetAt !== null && Date.now() >= budgetResetAt.getTime()) {
+		sessionTokensTotal = 0;
+		sessionTurnCount = 0;
+		budgetResetAt = null;
+	}
+	sessionTokensTotal += tokenCount;
+	sessionTurnCount++;
 }
 
 /** Current RPM from sliding window. */
@@ -217,6 +235,16 @@ function buildQuotaLabel(ctx: ExtensionContext): string | undefined {
 		const tpmColor = tpmPct > 0.85 ? "error" : tpmPct > 0.65 ? "warning" : "dim" as ThemeColor;
 		parts.push(ctx.ui.theme.fg(tpmColor, `${fmtTokens(tpm)}/${fmtTokens(quota.tokenLimit)} tpm`));
 	}
+	// Fixed-window budget from 429 body — cumulative spend + estimated turns remaining.
+	if (budgetLimit !== null) {
+		const pct = sessionTokensTotal / budgetLimit;
+		const color: ThemeColor = pct > 0.85 ? "error" : pct > 0.65 ? "warning" : "dim";
+		const avgCost = sessionTurnCount > 1 ? Math.round(sessionTokensTotal / sessionTurnCount) : null;
+		const remaining = budgetLimit - sessionTokensTotal;
+		const turnsLeft = avgCost && avgCost > 0 ? Math.floor(remaining / avgCost) : null;
+		const suffix = turnsLeft !== null ? ` ~${turnsLeft}t` : "";
+		parts.push(ctx.ui.theme.fg(color, `${fmtTokens(sessionTokensTotal)}/${fmtTokens(budgetLimit)} bgt${suffix}`));
+	}
 	return parts.length > 0 ? parts.join(ctx.ui.theme.fg("dim", "  ")) : undefined;
 }
 
@@ -246,6 +274,56 @@ let lastNotifiedPct: number | null = null;
 let lastContextNotifiedPct: number | null = null;
 let lastBudgetNotified: boolean = false; // pre-turn budget warning — fires once per session
 
+/** Countdown timer — ticks every second while rate-limited to show live time-to-reset. */
+let rateLimitCountdownTimer: ReturnType<typeof setInterval> | null = null;
+let rateLimitCtxRef: ExtensionContext | null = null;
+
+function clearRateLimitCountdown(): void {
+	if (rateLimitCountdownTimer !== null) { clearInterval(rateLimitCountdownTimer); rateLimitCountdownTimer = null; }
+}
+
+function startRateLimitCountdown(ctx: ExtensionContext): void {
+	rateLimitCtxRef = ctx;
+	clearRateLimitCountdown();
+	rateLimitCountdownTimer = setInterval(() => {
+		if (!rateLimited.isLimited || rateLimitCtxRef === null) { clearRateLimitCountdown(); return; }
+		// Auto-clear once the reset time has passed.
+		if (budgetResetAt !== null && Date.now() >= budgetResetAt.getTime()) {
+			rateLimited.isLimited = false;
+			rateLimited.resetAt = null;
+			rateLimited.retryAfterSecs = null;
+			clearRateLimitCountdown();
+		}
+		updateQuotaStatus(rateLimitCtxRef);
+	}, 1000);
+}
+
+/** Extract body text from an after_provider_response event for 429 parsing. */
+function extractBodyText(event: unknown): string {
+	const e = event as Record<string, unknown>;
+	for (const key of ["body", "error", "text", "rawBody"]) {
+		const v = e[key];
+		if (typeof v === "string" && v.length > 0) return v;
+		if (v instanceof Error) return v.message;
+	}
+	const err = e["error"];
+	if (err && typeof err === "object") {
+		const nested = (err as Record<string, unknown>)["message"];
+		if (typeof nested === "string") return nested;
+	}
+	return "";
+}
+
+/** Parse budget ceiling and reset time from a 429 response body. */
+function parseRateLimitBody(event: unknown): { limit: number | null; resetAt: Date | null } {
+	const text = extractBodyText(event);
+	const limitMatch = text.match(/Current limit:\s*(\d+)/);
+	const resetMatch = text.match(/Limit resets\s+at:\s*(\d{4}-\d{2}-\d{2})[\sT](\d{2}:\d{2}:\d{2})\s*UTC/i);
+	const limit = limitMatch ? parseInt(limitMatch[1], 10) : null;
+	const resetAt = resetMatch ? new Date(`${resetMatch[1]}T${resetMatch[2]}Z`) : null;
+	return { limit, resetAt };
+}
+
 function updateQuotaStatus(ctx: ExtensionContext): void {
 	if (ctx.model?.provider !== PROVIDER_NAME) {
 		ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
@@ -253,12 +331,22 @@ function updateQuotaStatus(ctx: ExtensionContext): void {
 	}
 
 	if (rateLimited.isLimited) {
-		const reset = rateLimited.resetAt
-			? `reset ${fmtResetTime(rateLimited.resetAt)}`
-			: rateLimited.retryAfterSecs
-				? `retry in ${rateLimited.retryAfterSecs}s`
-				: "rate limited";
-		ctx.ui.setStatus(QUOTA_STATUS_KEY, ctx.ui.theme.fg("error", `⛔ ${reset}`));
+		let countdownStr = "";
+		if (budgetResetAt) {
+			const remainMs = budgetResetAt.getTime() - Date.now();
+			if (remainMs > 0) {
+				const remainSecs = Math.ceil(remainMs / 1000);
+				const hh = Math.floor(remainSecs / 3600);
+				const mm = Math.floor((remainSecs % 3600) / 60).toString().padStart(2, "0");
+				const ss = (remainSecs % 60).toString().padStart(2, "0");
+				countdownStr = ` ${hh > 0 ? `${hh}:` : ""}${mm}:${ss}`;
+			}
+		} else if (rateLimited.retryAfterSecs !== null) {
+			countdownStr = ` retry in ${rateLimited.retryAfterSecs}s`;
+		} else if (rateLimited.resetAt) {
+			countdownStr = ` reset ${fmtResetTime(rateLimited.resetAt)}`;
+		}
+		ctx.ui.setStatus(QUOTA_STATUS_KEY, ctx.ui.theme.fg("error", `⛔${countdownStr}`));
 		return;
 	}
 
@@ -423,8 +511,32 @@ export default async function registerOpenAICompat(pi: ExtensionAPI): Promise<vo
 	pi.on("before_provider_request", (_event, ctx) => {
 		trackRequestStart();
 
-		// Pre-turn budget check — warn if this request will likely hit the wall.
-		if (quota.tokenLimit !== null) {
+		// Pre-turn budget check against cumulative fixed-window budget (from 429 body) or per-minute TPM.
+		if (budgetLimit !== null) {
+			// If the budget window has rolled over since the last 429, reset our counters.
+			if (budgetResetAt !== null && Date.now() >= budgetResetAt.getTime()) {
+				sessionTokensTotal = 0;
+				sessionTurnCount = 0;
+				budgetResetAt = null;
+				lastBudgetNotified = false;
+			}
+			const usage = ctx.getContextUsage();
+			const ctxTokens = usage?.tokens ?? 0;
+			const projected = sessionTokensTotal + ctxTokens;
+			const pct = projected / budgetLimit;
+			const avgCost = sessionTurnCount > 0 ? Math.round(sessionTokensTotal / sessionTurnCount) : ctxTokens;
+			const remaining = budgetLimit - sessionTokensTotal;
+			const turnsLeft = avgCost > 0 ? Math.floor(remaining / avgCost) : null;
+			if (pct >= 0.9 && !lastBudgetNotified) {
+				lastBudgetNotified = true;
+				const turnsMsg = turnsLeft !== null ? ` (~${turnsLeft} turn${turnsLeft === 1 ? "" : "s"} remaining at current avg)` : "";
+				ctx.ui.notify(
+					`⚠️ Budget at ${Math.round(pct * 100)}%: ${fmtTokens(sessionTokensTotal)}/${fmtTokens(budgetLimit)} used${turnsMsg}. Context: ${fmtTokens(ctxTokens)}. Compact to extend.`,
+					"warning"
+				);
+			}
+		} else if (quota.tokenLimit !== null) {
+			// Fallback: per-minute rolling TPM check (before first 429 teaches us the real budget).
 			const usage = ctx.getContextUsage();
 			const ctxTokens = usage?.tokens ?? 0;
 			const tpmUsed = getRollingTPM() + ctxTokens;
@@ -432,7 +544,7 @@ export default async function registerOpenAICompat(pi: ExtensionAPI): Promise<vo
 			if (budgetPct >= 0.9 && !lastBudgetNotified) {
 				lastBudgetNotified = true;
 				ctx.ui.notify(
-					`⚠️ Pre-turn budget warning: context (${fmtTokens(ctxTokens)}) + current TPM usage (${fmtTokens(getRollingTPM())}) = ${fmtTokens(tpmUsed)}/${fmtTokens(quota.tokenLimit)}. This request may be cut off by the TPM limit. Consider compacting context or waiting.`,
+					`⚠️ TPM at ${Math.round(budgetPct * 100)}%: context (${fmtTokens(ctxTokens)}) + rolling (${fmtTokens(getRollingTPM())}) = ${fmtTokens(tpmUsed)}/${fmtTokens(quota.tokenLimit)}. Consider compacting.`,
 					"warning"
 				);
 			}
@@ -444,20 +556,33 @@ export default async function registerOpenAICompat(pi: ExtensionAPI): Promise<vo
 		if (ctx.model?.provider !== PROVIDER_NAME) return;
 		if (event.status === 429) {
 			rateLimited.isLimited = true;
-			logEvent(ctx, { ts: new Date().toISOString(), event: "429", details: { tpm: getRollingTPM(), rpm: getRollingRPM() } });
 			lastNotifiedPct = 0;
-			const retryRaw = event.headers["retry-after"];
-			rateLimited.retryAfterSecs = retryRaw ? parseInt(retryRaw, 10) : null;
-			if (rateLimited.retryAfterSecs !== null) {
-				const resetDate = new Date(Date.now() + rateLimited.retryAfterSecs * 1000);
-				rateLimited.resetAt = resetDate.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+			// Parse budget ceiling and reset time from the error body (more reliable than headers on streaming).
+			const parsed = parseRateLimitBody(event);
+			if (parsed.limit !== null) budgetLimit = parsed.limit;
+			if (parsed.resetAt !== null) {
+				budgetResetAt = parsed.resetAt;
+				rateLimited.resetAt = parsed.resetAt.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+			} else {
+				// Fallback: retry-after header.
+				const retryRaw = event.headers["retry-after"];
+				rateLimited.retryAfterSecs = retryRaw ? parseInt(retryRaw, 10) : null;
+				if (rateLimited.retryAfterSecs !== null) {
+					const resetDate = new Date(Date.now() + rateLimited.retryAfterSecs * 1000);
+					budgetResetAt = resetDate;
+					rateLimited.resetAt = resetDate.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+				}
 			}
-			ctx.ui.notify(`⛔ Token quota exhausted.${rateLimited.resetAt ? ` Resets at ${fmtResetTime(rateLimited.resetAt)}.` : ""} Switch to a different model or wait for reset.`, "error");
+			logEvent(ctx, { ts: new Date().toISOString(), event: "429", details: { tpm: getRollingTPM(), rpm: getRollingRPM(), budgetLimit, resetAt: rateLimited.resetAt } });
+			const resetLabel = rateLimited.resetAt ? ` Resets at ${fmtResetTime(rateLimited.resetAt)}.` : "";
+			ctx.ui.notify(`⛔ Token quota exhausted.${resetLabel} Wait for reset or switch model.`, "error");
+			startRateLimitCountdown(ctx);
 		} else if (event.status === 200) {
 			rateLimited.isLimited = false;
 			rateLimited.resetAt = null;
 			rateLimited.retryAfterSecs = null;
 			lastNotifiedPct = null;
+			clearRateLimitCountdown();
 		}
 		updateQuotaStatus(ctx);
 	});
@@ -537,6 +662,9 @@ export default async function registerOpenAICompat(pi: ExtensionAPI): Promise<vo
 		resetSessionStats();
 		resetWaitState(ctx);
 		lastContextNotifiedPct = null;
+		lastBudgetNotified = false;
+		// Note: sessionTokensTotal/budgetLimit are NOT reset here — the budget window is
+		// independent of Pi sessions and resets automatically when budgetResetAt passes.
 		updateQuotaStatus(ctx);
 		updateSessionStatus(ctx);
 	});
